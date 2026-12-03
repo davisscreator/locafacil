@@ -2949,8 +2949,16 @@ async function gerarReciboFormal() {
     const meses = ['janeiro','fevereiro','março','abril','maio','junho','julho','agosto','setembro','outubro','novembro','dezembro'];
     const dataLocal = `Pedra Branca do Amapari – AP, ${hoje.getDate()} de ${meses[hoje.getMonth()]} de ${hoje.getFullYear()}.`;
     ctx.textAlign='right';
-    // quebra se longo
+    // Meses longos (novembro, dezembro, setembro, fevereiro, outubro) estouravam
+    // a margem esquerda do papel. Encolhe a fonte só o necessário para caber.
+    let fData = 40;
+    while (fData > 28) {
+      ctx.font = fData + 'px Georgia, serif';
+      if (ctx.measureText(dataLocal).width <= W - 200) break;
+      fData--;
+    }
     ctx.fillText(dataLocal, W-100, y);
+    ctx.font = '40px Georgia, serif';   // devolve a fonte padrão do corpo
     ctx.textAlign='left';
 
     // assinatura (imagem)
