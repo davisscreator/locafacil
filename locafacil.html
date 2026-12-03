@@ -2587,8 +2587,21 @@ async function desenharOrcamento(d) {
 }
 
 // PDF de 1 página A4 com a imagem — sem biblioteca externa, funciona offline
-function montarPDF(jpegBytes, larguraPx, alturaPx) {
+function montarPDF(jpegBytes, larguraPx, alturaPx, manterProporcao) {
   const A4W = 595.28, A4H = 841.89;
+  // Por padrão a imagem é esticada na folha inteira (o orçamento já é A4, não distorce).
+  // Com manterProporcao, encaixa sem deformar e centraliza — é o caso do recibo, que é 4:5.
+  let imgW = A4W, imgH = A4H, imgX = 0, imgY = 0;
+  if (manterProporcao) {
+    const margem = 28;                       // ~1cm de respiro na folha
+    const dispW = A4W - margem*2, dispH = A4H - margem*2;
+    const escala = Math.min(dispW / larguraPx, dispH / alturaPx);
+    imgW = larguraPx * escala;
+    imgH = alturaPx  * escala;
+    imgX = (A4W - imgW) / 2;
+    imgY = (A4H - imgH) / 2;
+  }
+  const r2 = n => Math.round(n * 100) / 100;
   const enc = s => new TextEncoder().encode(s);
   const partes = []; let tamanho = 0;
   const push = b => { const u = typeof b === 'string' ? enc(b) : b; partes.push(u); tamanho += u.length; };
@@ -2604,7 +2617,7 @@ function montarPDF(jpegBytes, larguraPx, alturaPx) {
     + `/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/DCTDecode/Length ${jpegBytes.length}>>\nstream\n`);
   push(jpegBytes);
   push('\nendstream\nendobj\n');
-  const conteudo = `q ${A4W} 0 0 ${A4H} 0 0 cm /I0 Do Q\n`;
+  const conteudo = `q ${r2(imgW)} 0 0 ${r2(imgH)} ${r2(imgX)} ${r2(imgY)} cm /I0 Do Q\n`;
   off[5] = tamanho;
   push(`5 0 obj\n<</Length ${conteudo.length}>>\nstream\n${conteudo}endstream\nendobj\n`);
 
@@ -2859,12 +2872,12 @@ function diasPadraoRecibo(al) {
 }
 
 // ── RECIBO FORMAL ──
-async function gerarReciboFormal() {
-  const btn = document.getElementById('btn-recibo-formal');
-  if (btn) { btn.disabled=true; btn.textContent='Gerando...'; }
-  try {
+// Desenha o recibo e devolve o canvas. PNG e PDF usam este mesmo desenho,
+// pra não existirem dois recibos diferentes para manter.
+async function desenharRecibo() {
+  {
     const al = alugueis.find(x=>x.id===voucherAluguelId);
-    if (!al) return;
+    if (!al) return null;
 
     const W=1080, H=1350;
     const cv=document.createElement('canvas');
@@ -2990,18 +3003,69 @@ async function gerarReciboFormal() {
     ctx.fillText('Lince Serviços e Eventos LTDA', W/2, H-90);
     ctx.textAlign='left';
 
-    // compartilhar
-    cv.toBlob(async(blob)=>{
-      const file=new File([blob],'recibo-lince.png',{type:'image/png'});
-      if(navigator.share&&navigator.canShare&&navigator.canShare({files:[file]})){
-        await navigator.share({files:[file],title:'Recibo Lince'});
-      } else {
-        const url=cv.toDataURL('image/png');const link=document.createElement('a');link.href=url;link.download='recibo-lince.png';link.click();
-        showToast('✅ Recibo salvo!');
-      }
-    },'image/png');
-  } catch(e){console.error(e);showToast('Erro ao gerar recibo');}
-  if (btn) { btn.disabled=false; btn.innerHTML='🧾 Recibo Formal'; }
+    return cv;
+  }
+}
+
+// nome do arquivo a partir do cliente, pra ele achar depois no celular
+function nomeArquivoRecibo(ext) {
+  const al = alugueis.find(x=>x.id===voucherAluguelId);
+  const digitado = (document.getElementById('recibo-nome')?.value || '').trim();
+  const quem = (digitado || (al && al.cliente) || 'cliente')
+    .replace(/[^a-zA-Z0-9]+/g,'-').replace(/^-|-$/g,'').toLowerCase();
+  return `recibo-${quem || 'cliente'}.${ext}`;
+}
+
+// Recibo como imagem (PNG)
+async function gerarReciboFormal() {
+  const btn = document.getElementById('btn-recibo-formal');
+  if (btn) { btn.disabled=true; btn.textContent='Gerando...'; }
+  try {
+    const cv = await desenharRecibo();
+    if (!cv) throw new Error('aluguel não encontrado');
+    const nome = nomeArquivoRecibo('png');
+    const blob = await new Promise(r => cv.toBlob(r, 'image/png'));
+    const file = new File([blob], nome, {type:'image/png'});
+    if (navigator.share && navigator.canShare && navigator.canShare({files:[file]})) {
+      await navigator.share({files:[file], title:'Recibo Lince'});
+    } else {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = nome; a.click();
+      setTimeout(()=>URL.revokeObjectURL(url), 4000);
+      showToast('✅ Recibo salvo!');
+    }
+  } catch(e){ console.error(e); showToast('Erro ao gerar recibo: ' + (e.message||'erro')); }
+  if (btn) { btn.disabled=false; btn.innerHTML='🧾 Imagem'; }
+}
+
+// Recibo como PDF, centralizado numa folha A4
+async function gerarReciboPDF() {
+  const btn = document.getElementById('btn-recibo-pdf');
+  if (btn) { btn.disabled=true; btn.textContent='Gerando...'; }
+  try {
+    const cv = await desenharRecibo();
+    if (!cv) throw new Error('aluguel não encontrado');
+    const dataUrl = cv.toDataURL('image/jpeg', 0.92);
+    const bin = atob(dataUrl.split(',')[1]);
+    const bytes = new Uint8Array(bin.length);
+    for (let i=0;i<bin.length;i++) bytes[i] = bin.charCodeAt(i);
+    // true = encaixa na folha sem esticar (o recibo é 4:5, a folha é A4)
+    const pdf = montarPDF(bytes, cv.width, cv.height, true);
+    const blob = new Blob([pdf], { type:'application/pdf' });
+    const nome = nomeArquivoRecibo('pdf');
+    const file = new File([blob], nome, { type:'application/pdf' });
+    if (navigator.share && navigator.canShare && navigator.canShare({files:[file]})) {
+      await navigator.share({ files:[file], title:'Recibo Lince' });
+    } else {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = nome; a.click();
+      setTimeout(()=>URL.revokeObjectURL(url), 4000);
+      showToast('✅ PDF salvo!');
+    }
+  } catch(e){ console.error(e); showToast('Erro ao gerar PDF: ' + (e.message||'erro')); }
+  if (btn) { btn.disabled=false; btn.innerHTML='📄 PDF'; }
 }
 
 async function gerarImagem() {
@@ -3399,7 +3463,11 @@ function compartilharTexto() {
         <input type="text" class="form-input" id="recibo-nome" placeholder="Deixe vazio para usar o nome do agendamento" style="margin-bottom:10px"/>
         <label style="font-size:12px;font-weight:600;color:var(--text2);margin-bottom:6px;display:block">Dia(s) do evento no recibo</label>
         <input type="text" class="form-input" id="recibo-dias" placeholder="Ex: 25 e 26/07/2026" style="margin-bottom:8px"/>
-        <button class="btn-secondary" onclick="gerarReciboFormal()" id="btn-recibo-formal" style="background:#fff;color:#0F0F0F;border:1.5px solid var(--border)">🧾 Recibo Formal</button>
+        <label style="font-size:12px;font-weight:600;color:var(--text2);margin-bottom:6px;display:block">Recibo formal</label>
+        <div style="display:flex;gap:10px">
+          <button class="btn-secondary" onclick="gerarReciboFormal()" id="btn-recibo-formal" style="flex:1;background:#fff;color:#0F0F0F;border:1.5px solid var(--border)">🧾 Imagem</button>
+          <button class="btn-secondary" onclick="gerarReciboPDF()" id="btn-recibo-pdf" style="flex:1;background:#fff;color:#0F0F0F;border:1.5px solid var(--border)">📄 PDF</button>
+        </div>
       </div>
       <div style="display:flex;gap:10px;margin-top:10px;padding-bottom:8px">
         <button class="btn-primary" onclick="gerarImagem()" id="btn-gerar-img">
